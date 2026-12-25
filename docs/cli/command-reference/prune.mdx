@@ -38,6 +38,10 @@ helix prune [INSTANCE] [OPTIONS]
 - The disk-cache volume of a disk-mode or S3 instance.
 - The per-instance directory under `.helix/`.
 
+It refuses to touch resources that belong to another project folder with the same project name. A
+volume created by CLI 3.10.1 or earlier does not record its folder, so it is protected only while a
+container started by a later CLI exists.
+
 It never runs a broad `docker system prune` or `podman system prune`, and it never deletes remote S3
 object-store data.
 

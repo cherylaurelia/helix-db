@@ -2,6 +2,7 @@ mod support;
 
 use assert_cmd::assert::Assert;
 use std::fs;
+use std::path::PathBuf;
 use support::CliFixture;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -114,7 +115,7 @@ async fn disk_runtime_commands_cover_resource_reuse_status_cleanup_and_errors() 
     let log = fixture.runtime_log();
     assert!(log.contains("network create"));
     assert!(log.contains(&format!(
-        "volume create --label helixdb.identity=20:disk-command-project/dev {container}-seaweedfs-data"
+        "--label helixdb.identity=20:disk-command-project/dev {container}-seaweedfs-data"
     )));
     assert!(log.contains(&format!(
         "run -d --restart unless-stopped --name {container}-seaweedfs"
@@ -134,7 +135,7 @@ async fn disk_runtime_commands_cover_resource_reuse_status_cleanup_and_errors() 
     // own volume with the minimum budget: SeaweedFS already keeps the data
     // on this machine.
     assert!(log.contains(&format!(
-        "volume create --label helixdb.identity=20:disk-command-project/dev {container}-cache"
+        "--label helixdb.identity=20:disk-command-project/dev {container}-cache"
     )));
     assert!(
         log.contains(&format!("-v {container}-cache:/var/cache/helix ")),
@@ -427,7 +428,7 @@ async fn fresh_hash_suffixed_names_get_their_own_digest() {
     let log = fixture.runtime_log();
     assert!(
         log.contains(&format!(
-            "volume create --label helixdb.identity=22:upgrade-corner-project/14527b3cbdf37376ceb9eda41d2afac4 {suffixed}-seaweedfs-data"
+            "--label helixdb.identity=22:upgrade-corner-project/14527b3cbdf37376ceb9eda41d2afac4 {suffixed}-seaweedfs-data"
         )),
         "expected a fresh labeled suffixed volume, got: {log}"
     );
@@ -589,13 +590,13 @@ async fn mixed_ownership_is_not_adopted() {
     );
     assert!(
         log.contains(&format!(
-            "volume create --label helixdb.identity=7:a-b-dev/{instance} {suffixed}-seaweedfs-data"
+            "--label helixdb.identity=7:a-b-dev/{instance} {suffixed}-seaweedfs-data"
         )),
         "mixed ownership must create its own volume, got: {log}"
     );
     assert!(
         !log.contains(&format!(
-            "volume create --label helixdb.identity=7:a-b-dev/{instance} {legacy}-seaweedfs-data"
+            "--label helixdb.identity=7:a-b-dev/{instance} {legacy}-seaweedfs-data"
         )),
         "mixed ownership must not reuse the foreign volume, got: {log}"
     );
@@ -1128,4 +1129,256 @@ fn restart_rejects_unavailable_or_invalid_published_ports() {
         assert!(stderr(command.assert().failure()).contains("published port"));
         assert!(!fixture.runtime_log().contains("run "));
     }
+}
+
+struct SameNameProjects {
+    fixture: CliFixture,
+    first: PathBuf,
+    second: PathBuf,
+    _server: MockServer,
+}
+
+async fn same_name_projects() -> SameNameProjects {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/healthz"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let fixture = CliFixture::new_with_fake_runtime();
+    let [first, second] = ["work", "play"].map(|parent| {
+        let project = fixture.root().join(parent).join("api");
+        fixture
+            .command()
+            .args(["init", "--path"])
+            .arg(&project)
+            .args(["local", "--port"])
+            .arg(server.address().port().to_string())
+            .args(["--disk", "--no-skills"])
+            .assert()
+            .success();
+        dunce::canonicalize(project).unwrap()
+    });
+    SameNameProjects {
+        fixture,
+        first,
+        second,
+        _server: server,
+    }
+}
+
+fn assert_no_runtime_changes(log: &str) {
+    for change in [
+        "run ",
+        "rm ",
+        "restart ",
+        "pull ",
+        "volume create",
+        "volume rm",
+        "network rm",
+    ] {
+        assert!(
+            !log.lines().any(|line| line.starts_with(change)),
+            "expected no `{change}`, got: {log}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_named_project_cannot_adopt_or_delete_another_projects_data() {
+    let projects = same_name_projects().await;
+    for label in [
+        "HELIX_TEST_RUNTIME_CONTAINER_LABEL",
+        "HELIX_TEST_RUNTIME_VOLUME_LABEL",
+    ] {
+        for arguments in [
+            &["start", "dev"][..],
+            &["start", "dev", "--foreground"],
+            &["stop", "dev"],
+            &["restart", "dev"],
+            &["prune", "dev"],
+            &["prune", "--all", "--yes"],
+            &["explorer", "dev", "--no-open"],
+            &["explorer", "dev", "--stop"],
+        ] {
+            let error = stderr(
+                projects
+                    .fixture
+                    .command()
+                    .current_dir(&projects.second)
+                    .env(label, &projects.first)
+                    .args(arguments)
+                    .assert()
+                    .failure()
+                    .code(1),
+            );
+            assert!(
+                error.contains(&projects.first.display().to_string()),
+                "{arguments:?} must name the owning folder, got: {error}"
+            );
+        }
+    }
+    assert_no_runtime_changes(&projects.fixture.runtime_log());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_a_same_named_projects_instance_keeps_the_other_projects_data() {
+    let projects = same_name_projects().await;
+    projects
+        .fixture
+        .command()
+        .current_dir(&projects.second)
+        .args(["add", "local", "--name", "spare", "--port", "7070"])
+        .assert()
+        .success();
+    let warning = stderr(
+        projects
+            .fixture
+            .command()
+            .current_dir(&projects.second)
+            .env("HELIX_TEST_RUNTIME_VOLUME_LABEL", &projects.first)
+            .args(["delete", "dev", "--yes"])
+            .assert()
+            .success(),
+    );
+    assert!(
+        warning.contains("Could not remove all containers and volumes of 'dev'"),
+        "got: {warning}"
+    );
+    assert_no_runtime_changes(&projects.fixture.runtime_log());
+    let config = fs::read_to_string(projects.second.join("helix.toml")).unwrap();
+    assert!(!config.contains("[local.dev]"), "got: {config}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_does_not_report_another_projects_container() {
+    let projects = same_name_projects().await;
+    for (label, expected) in [
+        (&projects.first, "not created"),
+        (&projects.second, "Up 1 minute"),
+    ] {
+        let report = stdout(
+            projects
+                .fixture
+                .command()
+                .current_dir(&projects.second)
+                .env(
+                    "HELIX_TEST_RUNTIME_PS_OUTPUT",
+                    "helix-api-dev\tUp 1 minute\t",
+                )
+                .env("HELIX_TEST_RUNTIME_CONTAINER_LABEL", label)
+                .args(["status", "--json"])
+                .assert()
+                .success(),
+        );
+        assert!(report.contains(expected), "got: {report}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_project_keeps_its_resources() {
+    let projects = same_name_projects().await;
+    fs::remove_file(projects.first.join("helix.toml")).unwrap();
+    for arguments in [["start", "dev"], ["prune", "dev"]] {
+        projects
+            .fixture
+            .command()
+            .current_dir(&projects.second)
+            .env("HELIX_TEST_RUNTIME_VOLUME_LABEL", &projects.first)
+            .args(arguments)
+            .assert()
+            .success();
+    }
+    let log = projects.fixture.runtime_log();
+    assert!(
+        log.contains("volume rm helix-api-dev-seaweedfs-data"),
+        "got: {log}"
+    );
+    for volume in ["helix-api-dev-seaweedfs-data", "helix-api-dev-cache"] {
+        assert!(
+            log.lines().any(|line| line.starts_with("volume inspect")
+                && line.contains("helixdb.project-root")
+                && line.ends_with(volume)),
+            "expected an ownership check of {volume}, got: {log}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_folder_that_may_still_use_the_name_blocks_a_project() {
+    let projects = same_name_projects().await;
+    let owner = projects.first.join("helix.toml");
+    let config = fs::read_to_string(&owner).unwrap();
+    let stop = || {
+        projects
+            .fixture
+            .command()
+            .current_dir(&projects.second)
+            .env("HELIX_TEST_RUNTIME_VOLUME_LABEL", &projects.first)
+            .args(["stop", "dev"])
+            .assert()
+    };
+    fs::write(&owner, config.replace("name = \"api\"", "name = \"other\"")).unwrap();
+    stop().success();
+    fs::write(&owner, "not toml").unwrap();
+    stop().failure();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn started_resources_record_the_project_folder() {
+    let projects = same_name_projects().await;
+    projects
+        .fixture
+        .command()
+        .current_dir(&projects.first)
+        .args(["start", "dev"])
+        .assert()
+        .success();
+    let label = format!("--label helixdb.project-root={}", projects.first.display());
+    let log = projects.fixture.runtime_log();
+    for resource in [
+        "volume create",
+        "-cache",
+        "run -d --restart unless-stopped --name helix-api-dev -p",
+    ] {
+        assert!(
+            log.lines()
+                .any(|line| line.contains(resource) && line.contains(&label)),
+            "expected {resource} with {label}, got: {log}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_reached_through_a_symlink_owns_its_resources() {
+    let projects = same_name_projects().await;
+    let link = projects.fixture.root().join("link");
+    std::os::unix::fs::symlink(&projects.first, &link).unwrap();
+    projects
+        .fixture
+        .command()
+        .current_dir(&link)
+        .env("PWD", &link)
+        .env("HELIX_TEST_RUNTIME_VOLUME_LABEL", &projects.first)
+        .args(["start", "dev"])
+        .assert()
+        .success();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unreadable_ownership_stops_a_prune() {
+    let projects = same_name_projects().await;
+    let error = stderr(
+        projects
+            .fixture
+            .command()
+            .current_dir(&projects.second)
+            .env("HELIX_TEST_RUNTIME_CONTAINER_LABEL", "denied")
+            .args(["prune", "dev"])
+            .assert()
+            .failure(),
+    );
+    assert!(error.contains("permission denied"), "got: {error}");
+    assert_no_runtime_changes(&projects.fixture.runtime_log());
 }

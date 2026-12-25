@@ -31,8 +31,13 @@ pub async fn run(instance: String, yes: bool) -> Result<()> {
     }
 
     let op = Operation::new("Deleting", &instance);
-    if matches!(info, InstanceInfo::Local(_)) {
-        let _ = LocalRuntime::new(&project).prune_instance(&instance);
+    if matches!(info, InstanceInfo::Local(_))
+        && let Err(error) = LocalRuntime::new(&project).prune_instance(&instance)
+    {
+        output::warning(&format!(
+            "Could not remove all containers and volumes of '{instance}': {}",
+            CliError::from_report(&error).message
+        ));
     }
 
     project.config.local.remove(&instance);

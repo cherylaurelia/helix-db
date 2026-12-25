@@ -374,6 +374,10 @@ if "%1"=="logs" (
 if "%1"=="container" (
   if "%2"=="inspect" (
     if defined HELIX_TEST_RUNTIME_CONTAINER_LABEL (
+      if "%HELIX_TEST_RUNTIME_CONTAINER_LABEL%"=="denied" (
+        echo permission denied 1>&2
+        exit /b 1
+      )
       if "%HELIX_TEST_RUNTIME_CONTAINER_LABEL%"=="missing" (
         echo No such object 1>&2
         exit /b 1
@@ -648,6 +652,10 @@ case "$1" in
   container)
     if [ "$2" = "inspect" ]; then
       label="${HELIX_TEST_RUNTIME_CONTAINER_LABEL:-$HELIX_TEST_RUNTIME_LABEL_PROBE}"
+      if [ "$label" = "denied" ]; then
+        echo "permission denied" >&2
+        exit 1
+      fi
       if [ "$label" = "missing" ]; then
         echo "No such object" >&2
         exit 1

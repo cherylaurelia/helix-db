@@ -27,11 +27,12 @@ Find the error the CLI printed, then apply its fix. Most errors also print a `hi
 | --- | --- |
 | `Docker is not installed` or `Docker is not running` | The CLI tries to start the daemon (Docker Desktop, Colima, OrbStack, or `podman machine` on macOS; `systemctl start docker` on Linux). If that fails, start it as the hint shows. For Podman, set `container_runtime = "podman"` under `[project]`. Sandboxes and CI runners without root often cannot run containers. |
 | `Failed to start <container>` with `port is already allocated` | Another container or process holds the port (`helix add local` always defaults to `6969`). Find it with `helix status`, then pick a free port: `helix start staging --port 7070 --persist`. |
+| `local instance '<name>' belongs to another project named '<project>' in <folder>` | Containers and volumes are named after the project and instance, so two folders whose `[project]` `name` matches, such as two clones or git worktrees, would share one database. Give one of them another `name` in `helix.toml`; the renamed project starts with an empty database, so rename the one whose data you do not need. |
 | `local Helix did not become ready in time` | No `GET /healthz` answer within about 30 seconds. Read `helix logs <instance>`, then run `helix doctor <instance>`. |
 | `cannot reach Helix instance '<name>' at http://localhost:<port>/v2/query` | Nothing listens there. Run `helix start <instance>` and check `helix status <instance>`, or pass `--host` and `--port` for another server. |
 | `no default query target` or `no default local instance` | Several instances, none named `dev`, and no terminal to prompt. Pass one of the listed names. |
 | `Cannot delete the final instance '<name>'` | Add the replacement with `helix add` first. |
-| Volumes left after `helix delete` | The runtime was stopped, so cleanup failed silently. Start it and run `helix prune <instance>`; it works for instances no longer in `helix.toml`. |
+| Volumes left after `helix delete` | The runtime was stopped, so cleanup failed with a warning. Start it and run `helix prune <instance>`; it works for instances no longer in `helix.toml`. |
 | `Cypher CLI requests currently require a local instance` | `helix cypher` is local only. Send Cypher to Helix Cloud with an SDK or `POST /v2/cypher`. |
 
 ## Queries

@@ -91,10 +91,12 @@ pub async fn run(args: Args) -> Result<()> {
     let runtime = LocalRuntime::new(&project);
     if args.stop {
         LocalRuntime::check_available(runtime.runtime())?;
+        runtime.ensure_not_other_project(&instance)?;
         return stop(&runtime, &instance);
     }
     let image = explorer_image(args.image, std::env::var(EXPLORER_IMAGE_ENV).ok())?;
     LocalRuntime::check_available(runtime.runtime())?;
+    runtime.ensure_not_other_project(&instance)?;
 
     output::intro(&format!("Opening the Explorer for {instance}"));
     let Some(instance_port) = runtime.instance_port(&instance) else {

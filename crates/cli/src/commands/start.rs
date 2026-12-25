@@ -44,7 +44,7 @@ pub async fn run(
     project.ensure_instance_dir(&instance)?;
 
     let runtime = LocalRuntime::new(&project);
-    let prepared = runtime.prepare_start(&config)?;
+    let prepared = runtime.prepare_start(&instance, &config)?;
 
     if persist {
         project

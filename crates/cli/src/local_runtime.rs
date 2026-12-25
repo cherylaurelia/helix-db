@@ -1,4 +1,4 @@
-use crate::config::{ContainerRuntime, LocalInstanceConfig};
+use crate::config::{ContainerRuntime, HelixConfig, LocalInstanceConfig};
 use crate::errors::CliError;
 use crate::image;
 use crate::output::Step;
@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,6 +23,11 @@ pub const CONTAINER_PORT: u16 = 8080;
 /// inside its container.
 pub const EXPLORER_CONTAINER_PORT: u16 = 3000;
 const IDENTITY_LABEL: &str = "helixdb.identity";
+const PROJECT_ROOT_LABEL: &str = "helixdb.project-root";
+const CONTAINER_PROJECT_ROOT_FORMAT: &str =
+    r#"{{if .Config.Labels}}{{index .Config.Labels "helixdb.project-root"}}{{end}}"#;
+const VOLUME_PROJECT_ROOT_FORMAT: &str =
+    r#"{{if .Labels}}{{index .Labels "helixdb.project-root"}}{{end}}"#;
 /// Marks a container as an instance's Explorer rather than the instance
 /// itself, which carries the same identity label.
 const ROLE_LABEL: &str = "helixdb.role";
@@ -91,6 +97,7 @@ const TEST_CONTAINER_RUNTIME_BIN_ENV: &str = "HELIX_TEST_CONTAINER_RUNTIME_BIN";
 pub struct LocalRuntime {
     runtime: ContainerRuntime,
     project_name: String,
+    project_root: String,
 }
 
 #[derive(Debug, Clone)]
@@ -183,6 +190,10 @@ impl LocalRuntime {
         Self {
             runtime: project.config.project.container_runtime,
             project_name: project.config.project.name.clone(),
+            project_root: dunce::canonicalize(&project.root)
+                .unwrap_or_else(|_| project.root.clone())
+                .display()
+                .to_string(),
         }
     }
 
@@ -304,6 +315,13 @@ impl LocalRuntime {
         )
     }
 
+    fn instance_labels(&self, instance_name: &str) -> [String; 2] {
+        [
+            format!("{PROJECT_ROOT_LABEL}={}", self.project_root),
+            format!("{IDENTITY_LABEL}={}", self.instance_identity(instance_name)),
+        ]
+    }
+
     fn adopts_legacy_name(&self, legacy: &str, identity: &str) -> bool {
         let seaweedfs = format!("{legacy}-seaweedfs");
         let network = format!("{legacy}-net");
@@ -333,6 +351,57 @@ impl LocalRuntime {
         found
     }
 
+    /// The folder of another project with the same name that created this instance's
+    /// resources, while that folder still holds a `helix.toml` with that name.
+    fn other_project_root(&self, instance_name: &str) -> Result<Option<String>> {
+        let container = self.container_name(instance_name);
+        let data_volume = self.disk_resources(instance_name).volume;
+        let cache_volume = self.cache_volume(instance_name);
+        for (kind, root_format, resource) in [
+            ("container", CONTAINER_PROJECT_ROOT_FORMAT, &container),
+            ("volume", VOLUME_PROJECT_ROOT_FORMAT, &data_volume),
+            ("volume", VOLUME_PROJECT_ROOT_FORMAT, &cache_volume),
+        ] {
+            let output = self.run_command(&[kind, "inspect", "--format", root_format, resource])?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if missing_resource(&stderr) {
+                    continue;
+                }
+                return Err(eyre!("Failed to inspect {resource}: {}", stderr.trim()));
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let root = stdout.trim_end_matches(['\r', '\n']);
+            let config = Path::new(root).join("helix.toml");
+            let renamed = || {
+                HelixConfig::from_file_allow_no_instances(&config)
+                    .is_ok_and(|config| config.project.name != self.project_name)
+            };
+            if !root.is_empty() && root != self.project_root && config.is_file() && !renamed() {
+                return Ok(Some(root.to_owned()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Fail when the instance's resources belong to another project folder, so a
+    /// command never replaces that project's container or deletes its data.
+    pub fn ensure_not_other_project(&self, instance_name: &str) -> Result<()> {
+        let Some(root) = self.other_project_root(instance_name)? else {
+            return Ok(());
+        };
+        Err(CliError::new(format!(
+            "local instance '{instance_name}' belongs to another project named '{}' in {root}",
+            self.project_name
+        ))
+        .with_hint(format!(
+            "it was left unchanged; change the [project] name in {} or in the other folder, \
+             and the renamed project starts with an empty database",
+            Path::new(&self.project_root).join("helix.toml").display()
+        ))
+        .into())
+    }
+
     fn resource_label(&self, args: &[&str]) -> Option<String> {
         let mut command = self.runtime_command();
         command.args(args);
@@ -341,8 +410,13 @@ impl LocalRuntime {
 
     /// Resolve all required images before replacing any running containers.
     /// Run Helix by immutable image ID so a concurrent tag update cannot change it.
-    pub fn prepare_start(&self, config: &LocalInstanceConfig) -> Result<PreparedStart> {
+    pub fn prepare_start(
+        &self,
+        instance_name: &str,
+        config: &LocalInstanceConfig,
+    ) -> Result<PreparedStart> {
         Self::check_available(self.runtime)?;
+        self.ensure_not_other_project(instance_name)?;
         let reference = config.image_ref();
         let policy = config
             .pull
@@ -423,7 +497,7 @@ impl LocalRuntime {
             true,
             &storage,
             &telemetry_env(),
-            &self.instance_identity(instance_name),
+            &self.instance_labels(instance_name),
         );
         let output = self
             .runtime_command()
@@ -457,7 +531,7 @@ impl LocalRuntime {
             false,
             &storage,
             &telemetry_env(),
-            &self.instance_identity(instance_name),
+            &self.instance_labels(instance_name),
         );
 
         let mut child = self
@@ -504,6 +578,7 @@ impl LocalRuntime {
 
     pub fn stop(&self, instance_name: &str) -> Result<bool> {
         Self::check_available(self.runtime)?;
+        self.ensure_not_other_project(instance_name)?;
         let name = self.container_name(instance_name);
         let removed_helix = self.remove_container(&name)?;
         let removed_disk_resources = self.remove_disk_resources(instance_name, false)?;
@@ -512,6 +587,7 @@ impl LocalRuntime {
 
     pub fn restart(&self, instance_name: &str) -> Result<()> {
         Self::check_available(self.runtime)?;
+        self.ensure_not_other_project(instance_name)?;
         let name = self.container_name(instance_name);
         let output = self
             .runtime_command()
@@ -607,7 +683,7 @@ impl LocalRuntime {
             return Ok(None);
         };
         let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() < 3 {
+        if parts.len() < 3 || self.other_project_root(instance_name)?.is_some() {
             return Ok(None);
         }
 
@@ -620,6 +696,7 @@ impl LocalRuntime {
     }
 
     pub fn prune_instance(&self, instance_name: &str) -> Result<bool> {
+        self.ensure_not_other_project(instance_name)?;
         let name = self.container_name(instance_name);
         let removed_explorer = self.remove_explorer(instance_name)?;
         let removed_helix = self.remove_container(&name)?;
@@ -903,7 +980,7 @@ impl LocalRuntime {
             }
         };
         let cache_volume = self.cache_volume(instance_name);
-        self.ensure_volume(&cache_volume, &self.instance_identity(instance_name))?;
+        self.ensure_volume(&cache_volume, &self.instance_labels(instance_name))?;
         Ok(HelixStorage::ObjectStore {
             network,
             cache_volume,
@@ -931,7 +1008,7 @@ impl LocalRuntime {
         let identity = self.instance_identity(instance_name);
         let _ = self.remove_container(&resources.legacy_minio_container);
         self.ensure_network(&resources.network, &identity)?;
-        self.ensure_volume(&resources.volume, &identity)?;
+        self.ensure_volume(&resources.volume, &self.instance_labels(instance_name))?;
         if self.resource_exists(&["volume", "inspect", &resources.legacy_minio_volume]) {
             // Name the command that removes only the old volume: prune also
             // deletes everything written to the new one since the upgrade.
@@ -992,16 +1069,15 @@ impl LocalRuntime {
         Ok(())
     }
 
-    fn ensure_volume(&self, volume: &str, identity: &str) -> Result<()> {
+    fn ensure_volume(&self, volume: &str, labels: &[String]) -> Result<()> {
         if self.resource_exists(&["volume", "inspect", volume]) {
             return Ok(());
         }
 
-        let label = format!("{IDENTITY_LABEL}={identity}");
         let output = self
             .runtime_command()
-            .args(["volume", "create", "--label"])
-            .arg(&label)
+            .args(["volume", "create"])
+            .args(labels.iter().flat_map(|label| ["--label", label]))
             .arg(volume)
             .output()
             .map_err(|e| eyre!("Failed to create volume {volume}: {e}"))?;
@@ -1595,7 +1671,7 @@ fn helix_run_args(
     detached: bool,
     storage: &HelixStorage,
     env: &[ContainerEnv],
-    identity: &str,
+    labels: &[String],
 ) -> Vec<String> {
     let mut args = vec!["run".to_string()];
     if detached {
@@ -1613,9 +1689,10 @@ fn helix_run_args(
         name.to_string(),
         "-p".to_string(),
         format!("{port}:{CONTAINER_PORT}"),
-        "--label".to_string(),
-        format!("{IDENTITY_LABEL}={identity}"),
     ]);
+    for label in labels {
+        args.extend(["--label".to_string(), label.clone()]);
+    }
 
     if let HelixStorage::ObjectStore {
         network,
@@ -2001,6 +2078,7 @@ mod tests {
         LocalRuntime {
             runtime: ContainerRuntime::Docker,
             project_name: project_name.to_string(),
+            project_root: "/work/demo".to_string(),
         }
     }
 
@@ -2320,7 +2398,7 @@ mod tests {
             true,
             &HelixStorage::Memory,
             &[],
-            "4:demo/dev",
+            &["helixdb.identity=4:demo/dev".to_string()],
         );
 
         assert_eq!(
@@ -2382,6 +2460,7 @@ mod tests {
         let podman = LocalRuntime {
             runtime: ContainerRuntime::Podman,
             project_name: "demo".to_string(),
+            project_root: "/work/demo".to_string(),
         };
         assert_eq!(
             runtime_for("demo").explorer_helix_url(6969),
@@ -2542,7 +2621,7 @@ mod tests {
                 "HELIX_TELEMETRY_LEVEL",
                 "off".to_string(),
             )],
-            "4:demo/dev",
+            &["helixdb.identity=4:demo/dev".to_string()],
         );
 
         assert!(has_pair(&args, "--network", "helix-demo-dev-net"));
@@ -2598,7 +2677,7 @@ mod tests {
             true,
             &storage,
             &[],
-            "16:My Helix Project/production",
+            &["helixdb.identity=16:My Helix Project/production".to_string()],
         );
 
         let Some(endpoint) = args
@@ -2648,7 +2727,7 @@ mod tests {
             true,
             &storage,
             &[],
-            "4:demo/dev",
+            &["helixdb.identity=4:demo/dev".to_string()],
         );
 
         assert!(!args.contains(&"--network".to_string()));

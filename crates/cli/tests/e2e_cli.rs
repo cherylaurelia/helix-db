@@ -356,7 +356,7 @@ fn s3_local_config_is_written_by_init_add_and_start_persist() {
     let container = "helix-s3-init-project-dev";
     assert!(
         log.contains(&format!(
-            "volume create --label helixdb.identity=15:s3-init-project/dev {container}-cache"
+            "--label helixdb.identity=15:s3-init-project/dev {container}-cache"
         )),
         "{log}"
     );
